@@ -27,6 +27,7 @@ members = [
     "crates/truce-gpu",
     "crates/truce-egui",
     "crates/truce-iced",
+    "crates/truce-webview",
     "crates/truce-shim-types",
     "crates/truce-simd",
     "crates/truce-font",
@@ -134,6 +135,7 @@ truce-cpu = { version = "0.64.0", path = "crates/truce-cpu" }
 truce-gpu = { version = "0.64.0", path = "crates/truce-gpu" }
 truce-egui = { version = "0.64.0", path = "crates/truce-egui" }
 truce-iced = { version = "0.64.0", path = "crates/truce-iced" }
+truce-webview = { version = "0.64.0", path = "crates/truce-webview" }
 truce-simd = { version = "0.64.0", path = "crates/truce-simd" }
 truce-font = { version = "0.64.0", path = "crates/truce-font" }
 truce-build = { version = "0.64.0", path = "crates/truce-build" }

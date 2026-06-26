@@ -1,0 +1,22 @@
+[package]
+name = "truce-webview"
+version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Webview-based GUI backend for truce audio plugins"
+
+[dependencies]
+truce-core = { workspace = true }
+truce-params = { workspace = true }
+serde_json = "1"
+log = "0.4"
+raw-window-handle = "0.6"
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+wry = { version = "0.47", default-features = false, features = ["os-webview", "protocol"] }
+
+[lints]
+workspace = true
