@@ -1,7 +1,6 @@
 mod parent;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use truce_core::editor::{Editor, EditorBridge, PluginContext, RawWindowHandle};
 use truce_params::Params;
@@ -9,6 +8,11 @@ use truce_params::Params;
 use parent::HostParent;
 
 const INIT_SCRIPT: &str = include_str!("init.js");
+
+// SAFETY: WebView is only accessed from the main UI thread (Editor::open/close/idle
+// and the wry IPC handler, which WebKit calls on the main thread on macOS).
+struct SendableWebView(wry::WebView);
+unsafe impl Send for SendableWebView {}
 
 /// A webview embedded as a plugin editor. Created with [`WebviewEditor::new`] and
 /// returned from `PluginLogic::editor()`.
@@ -19,12 +23,11 @@ pub struct WebviewEditor<P: Params> {
     params: Arc<P>,
     size: (u32, u32),
     content: WebContent,
-    webview: Option<SendableWebView>,
+    // Shared with the IPC handler so it can call evaluate_script for 'init'.
+    // The Mutex never actually contends because both open() and the IPC handler
+    // run on the main thread; it exists only to satisfy Send bounds.
+    webview: Arc<Mutex<Option<SendableWebView>>>,
     context: Option<PluginContext<P>>,
-    // Signals that JS sent 'init' — push all params on the next idle() tick.
-    // Set from the IPC handler (potentially a different thread), read in idle().
-    needs_init: Arc<AtomicBool>,
-    // Cached normalized values; diff-checked each idle() tick.
     last_values: Vec<f64>,
 }
 
@@ -42,18 +45,12 @@ impl<P: Params + 'static> WebviewEditor<P> {
             params,
             size,
             content,
-            webview: None,
+            webview: Arc::new(Mutex::new(None)),
             context: None,
-            needs_init: Arc::new(AtomicBool::new(false)),
             last_values: Vec::new(),
         }
     }
 }
-
-// SAFETY: WebView is only accessed from the main UI thread via Editor::open/close/idle.
-// All plugin hosts call these methods on the main thread.
-struct SendableWebView(wry::WebView);
-unsafe impl Send for SendableWebView {}
 
 impl<P: Params + 'static> Editor for WebviewEditor<P> {
     fn size(&self) -> (u32, u32) {
@@ -63,12 +60,10 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
         let typed = context.with_params(Arc::clone(&self.params));
         self.last_values = vec![f64::NAN; self.params.count()];
-        self.needs_init.store(false, Ordering::Relaxed);
 
-        // Clone the bridge so the IPC handler can call it directly.
-        // EditorBridge is Send + Sync, so this is safe across threads.
         let bridge: Arc<dyn EditorBridge> = Arc::clone(typed.bridge());
-        let needs_init = Arc::clone(&self.needs_init);
+        let wv_for_ipc = Arc::clone(&self.webview);
+        let param_count = self.params.count() as u32;
 
         let ipc_handler = move |req: wry::http::Request<String>| {
             let body = req.into_body();
@@ -77,7 +72,16 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
             };
             match msg["type"].as_str() {
                 Some("init") => {
-                    needs_init.store(true, Ordering::Relaxed);
+                    // JS page loaded and React is mounted — push the full param snapshot.
+                    let guard = wv_for_ipc.lock().unwrap();
+                    if let Some(wv) = guard.as_ref() {
+                        for id in 0..param_count {
+                            let normalized = bridge.get_param(id);
+                            let plain = bridge.get_param_plain(id);
+                            let formatted = bridge.format_param(id);
+                            push_param(&wv.0, id, normalized, plain, &formatted);
+                        }
+                    }
                 }
                 Some("begin_edit") => {
                     let id = msg["id"].as_u64().unwrap_or(0) as u32;
@@ -104,7 +108,7 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
                 position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
                 size: wry::dpi::LogicalSize::new(w as f64, h as f64).into(),
             })
-            .with_devtools(cfg!(debug_assertions))
+            .with_devtools(true)
             .with_initialization_script(INIT_SCRIPT)
             .with_ipc_handler(ipc_handler);
 
@@ -115,9 +119,8 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
 
         match builder.build_as_child(&host) {
             Ok(wv) => {
-                #[cfg(debug_assertions)]
                 wv.open_devtools();
-                self.webview = Some(SendableWebView(wv));
+                *self.webview.lock().unwrap() = Some(SendableWebView(wv));
             }
             Err(e) => log::error!("truce-webview: failed to create webview: {e}"),
         }
@@ -126,68 +129,34 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
     }
 
     fn close(&mut self) {
-        self.webview = None;
+        *self.webview.lock().unwrap() = None;
         self.context = None;
     }
 
-    // idle() is called by some hosts (e.g. AAX) at ~60fps. When available it pushes
-    // param changes to JS. Hosts that don't call idle() still work for JS→Rust
-    // (parameter changes) because the IPC handler calls the bridge directly.
+    // idle() is called by some hosts (e.g. AAX) at ~60fps and pushes param
+    // changes from the host back to JS (e.g. preset load, automation).
+    // Hosts that don't call idle() still work for JS→Rust because the IPC
+    // handler calls the bridge directly, and 'init' pushes the initial snapshot.
     fn idle(&mut self) {
-        if self.context.is_none() || self.webview.is_none() {
-            return;
-        }
+        let Some(ctx) = &self.context else { return };
+        let guard = self.webview.lock().unwrap();
+        let Some(wv) = guard.as_ref() else { return };
 
-        if self.needs_init.swap(false, Ordering::Relaxed) {
-            self.push_all_params();
-        } else {
-            self.push_changed_params();
-        }
-    }
-}
-
-impl<P: Params + 'static> WebviewEditor<P> {
-    fn push_all_params(&mut self) {
         let count = self.last_values.len() as u32;
-        let updates: Vec<(u32, f64, f64, String)> = (0..count)
-            .filter_map(|id| {
-                let ctx = self.context.as_ref()?;
-                let normalized = ctx.bridge().get_param(id);
+        let mut updates: Vec<(u32, f64, f64, String)> = Vec::new();
+
+        for id in 0..count {
+            let normalized = ctx.bridge().get_param(id);
+            if (normalized - self.last_values[id as usize]).abs() > 1e-9 {
                 let plain = ctx.bridge().get_param_plain(id);
                 let formatted = ctx.bridge().format_param(id);
-                Some((id, normalized, plain, formatted))
-            })
-            .collect();
+                updates.push((id, normalized, plain, formatted));
+            }
+        }
 
         for (id, normalized, plain, formatted) in updates {
             self.last_values[id as usize] = normalized;
-            if let Some(wv) = &self.webview {
-                push_param(&wv.0, id, normalized, plain, &formatted);
-            }
-        }
-    }
-
-    fn push_changed_params(&mut self) {
-        let count = self.last_values.len() as u32;
-        let updates: Vec<(u32, f64, f64, String)> = (0..count)
-            .filter_map(|id| {
-                let ctx = self.context.as_ref()?;
-                let normalized = ctx.bridge().get_param(id);
-                let prev = self.last_values[id as usize];
-                if (normalized - prev).abs() <= 1e-9 {
-                    return None;
-                }
-                let plain = ctx.bridge().get_param_plain(id);
-                let formatted = ctx.bridge().format_param(id);
-                Some((id, normalized, plain, formatted))
-            })
-            .collect();
-
-        for (id, normalized, plain, formatted) in updates {
-            self.last_values[id as usize] = normalized;
-            if let Some(wv) = &self.webview {
-                push_param(&wv.0, id, normalized, plain, &formatted);
-            }
+            push_param(&wv.0, id, normalized, plain, &formatted);
         }
     }
 }
