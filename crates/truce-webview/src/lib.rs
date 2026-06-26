@@ -1,20 +1,14 @@
 mod parent;
 
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use truce_core::editor::{Editor, IntoEditor, PluginContext, RawWindowHandle};
+use truce_core::editor::{Editor, EditorBridge, PluginContext, RawWindowHandle};
 use truce_params::Params;
 
 use parent::HostParent;
 
 const INIT_SCRIPT: &str = include_str!("init.js");
-
-enum IpcMsg {
-    Init,
-    BeginEdit(u32),
-    SetParam(u32, f64),
-    EndEdit(u32),
-}
 
 /// A webview embedded as a plugin editor. Created with [`WebviewEditor::new`] and
 /// returned from `PluginLogic::editor()`.
@@ -25,13 +19,12 @@ pub struct WebviewEditor<P: Params> {
     params: Arc<P>,
     size: (u32, u32),
     content: WebContent,
-    // Option<SendableWebView> is None between open/close cycles.
     webview: Option<SendableWebView>,
     context: Option<PluginContext<P>>,
-    tx: mpsc::SyncSender<IpcMsg>,
-    rx: mpsc::Receiver<IpcMsg>,
-    // Cached normalized values; diff-checked each idle() tick to avoid flooding
-    // evaluate_script with no-op updates.
+    // Signals that JS sent 'init' — push all params on the next idle() tick.
+    // Set from the IPC handler (potentially a different thread), read in idle().
+    needs_init: Arc<AtomicBool>,
+    // Cached normalized values; diff-checked each idle() tick.
     last_values: Vec<f64>,
 }
 
@@ -45,15 +38,13 @@ pub enum WebContent {
 
 impl<P: Params + 'static> WebviewEditor<P> {
     pub fn new(params: Arc<P>, size: (u32, u32), content: WebContent) -> Self {
-        let (tx, rx) = mpsc::sync_channel(64);
         Self {
             params,
             size,
             content,
             webview: None,
             context: None,
-            tx,
-            rx,
+            needs_init: Arc::new(AtomicBool::new(false)),
             last_values: Vec::new(),
         }
     }
@@ -72,40 +63,48 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
     fn open(&mut self, parent: RawWindowHandle, context: PluginContext) {
         let typed = context.with_params(Arc::clone(&self.params));
         self.last_values = vec![f64::NAN; self.params.count()];
+        self.needs_init.store(false, Ordering::Relaxed);
 
-        let tx = self.tx.clone();
+        // Clone the bridge so the IPC handler can call it directly.
+        // EditorBridge is Send + Sync, so this is safe across threads.
+        let bridge: Arc<dyn EditorBridge> = Arc::clone(typed.bridge());
+        let needs_init = Arc::clone(&self.needs_init);
+
         let ipc_handler = move |req: wry::http::Request<String>| {
             let body = req.into_body();
             let Ok(msg) = serde_json::from_str::<serde_json::Value>(&body) else {
                 return;
             };
-            let _ = match msg["type"].as_str() {
-                Some("init") => tx.try_send(IpcMsg::Init),
+            match msg["type"].as_str() {
+                Some("init") => {
+                    needs_init.store(true, Ordering::Relaxed);
+                }
                 Some("begin_edit") => {
                     let id = msg["id"].as_u64().unwrap_or(0) as u32;
-                    tx.try_send(IpcMsg::BeginEdit(id))
+                    bridge.begin_edit(id);
                 }
                 Some("set_param") => {
                     let id = msg["id"].as_u64().unwrap_or(0) as u32;
                     let val = msg["value"].as_f64().unwrap_or(0.0);
-                    tx.try_send(IpcMsg::SetParam(id, val))
+                    bridge.set_param(id, val);
                 }
                 Some("end_edit") => {
                     let id = msg["id"].as_u64().unwrap_or(0) as u32;
-                    tx.try_send(IpcMsg::EndEdit(id))
+                    bridge.end_edit(id);
                 }
-                _ => Ok(()),
-            };
+                _ => {}
+            }
         };
 
         let host = HostParent(parent);
         let (w, h) = self.size;
 
-        let builder = wry::WebViewBuilder::new_as_child(&host)
+        let builder = wry::WebViewBuilder::new()
             .with_bounds(wry::Rect {
                 position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
                 size: wry::dpi::LogicalSize::new(w as f64, h as f64).into(),
             })
+            .with_devtools(cfg!(debug_assertions))
             .with_initialization_script(INIT_SCRIPT)
             .with_ipc_handler(ipc_handler);
 
@@ -114,8 +113,12 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
             WebContent::Html(html) => builder.with_html(html.as_str()),
         };
 
-        match builder.build() {
-            Ok(wv) => self.webview = Some(SendableWebView(wv)),
+        match builder.build_as_child(&host) {
+            Ok(wv) => {
+                #[cfg(debug_assertions)]
+                wv.open_devtools();
+                self.webview = Some(SendableWebView(wv));
+            }
             Err(e) => log::error!("truce-webview: failed to create webview: {e}"),
         }
 
@@ -127,50 +130,25 @@ impl<P: Params + 'static> Editor for WebviewEditor<P> {
         self.context = None;
     }
 
+    // idle() is called by some hosts (e.g. AAX) at ~60fps. When available it pushes
+    // param changes to JS. Hosts that don't call idle() still work for JS→Rust
+    // (parameter changes) because the IPC handler calls the bridge directly.
     fn idle(&mut self) {
         if self.context.is_none() || self.webview.is_none() {
             return;
         }
 
-        // Drain IPC messages from JS before pushing param updates so that a
-        // JS-initiated set_param is reflected in the next diff pass below.
-        while let Ok(msg) = self.rx.try_recv() {
-            self.handle_ipc(msg);
+        if self.needs_init.swap(false, Ordering::Relaxed) {
+            self.push_all_params();
+        } else {
+            self.push_changed_params();
         }
-
-        self.push_changed_params();
     }
 }
 
 impl<P: Params + 'static> WebviewEditor<P> {
-    fn handle_ipc(&mut self, msg: IpcMsg) {
-        match msg {
-            IpcMsg::Init => self.push_all_params(),
-            IpcMsg::BeginEdit(id) => {
-                if let Some(ctx) = &self.context {
-                    ctx.bridge().begin_edit(id);
-                }
-            }
-            IpcMsg::SetParam(id, val) => {
-                if let Some(ctx) = &self.context {
-                    ctx.bridge().set_param(id, val);
-                    // Update cached value so we don't echo it back next idle tick.
-                    if let Some(slot) = self.last_values.get_mut(id as usize) {
-                        *slot = val;
-                    }
-                }
-            }
-            IpcMsg::EndEdit(id) => {
-                if let Some(ctx) = &self.context {
-                    ctx.bridge().end_edit(id);
-                }
-            }
-        }
-    }
-
     fn push_all_params(&mut self) {
         let count = self.last_values.len() as u32;
-        // Collect first to avoid simultaneous borrow of self.context and self.last_values.
         let updates: Vec<(u32, f64, f64, String)> = (0..count)
             .filter_map(|id| {
                 let ctx = self.context.as_ref()?;

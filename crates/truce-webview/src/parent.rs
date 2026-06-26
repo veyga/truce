@@ -3,15 +3,14 @@ use raw_window_handle::{
     HasWindowHandle, RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
     WindowsDisplayHandle, XlibDisplayHandle, XlibWindowHandle,
 };
+use std::num::NonZeroIsize;
 use std::ptr::NonNull;
 use truce_core::editor::RawWindowHandle as TruceHandle;
 
 /// Wraps truce's `RawWindowHandle` so wry can parent the webview to the host window.
 pub(crate) struct HostParent(pub TruceHandle);
 
-// SAFETY: The raw pointers in TruceHandle come from the host DAW and are valid for the
-// lifetime of the editor. We only access them from the main thread (Editor::open/close/idle).
-unsafe impl HasWindowHandle for HostParent {
+impl HasWindowHandle for HostParent {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let raw = match self.0 {
             TruceHandle::AppKit(ptr) => {
@@ -19,8 +18,9 @@ unsafe impl HasWindowHandle for HostParent {
                 RawWindowHandle::AppKit(AppKitWindowHandle::new(nn.cast()))
             }
             TruceHandle::Win32(ptr) => {
-                let nn = NonNull::new(ptr).ok_or(HandleError::Unavailable)?;
-                RawWindowHandle::Win32(Win32WindowHandle::new(nn.cast()))
+                let isize_val = ptr as isize;
+                let nz = NonZeroIsize::new(isize_val).ok_or(HandleError::Unavailable)?;
+                RawWindowHandle::Win32(Win32WindowHandle::new(nz))
             }
             TruceHandle::X11(id) => RawWindowHandle::Xlib(XlibWindowHandle::new(id)),
             TruceHandle::UiKit(_) => return Err(HandleError::Unavailable),
@@ -29,8 +29,7 @@ unsafe impl HasWindowHandle for HostParent {
     }
 }
 
-// SAFETY: same justification as HasWindowHandle above.
-unsafe impl HasDisplayHandle for HostParent {
+impl HasDisplayHandle for HostParent {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         let raw = match self.0 {
             TruceHandle::AppKit(_) => {
